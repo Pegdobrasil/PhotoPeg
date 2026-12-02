@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import gc
+import threading
 import re
 import traceback
 import uuid
@@ -37,6 +39,10 @@ DEFAULT_MARGIN_PERCENT = 8
 DEFAULT_JPEG_QUALITY = 95
 
 bg_session = None
+bg_lock = threading.RLock()
+bg_timer = None
+bg_generation = 0
+BG_IDLE_SECONDS = 600
 
 
 class SaveEditedPayload(BaseModel):
@@ -45,15 +51,6 @@ class SaveEditedPayload(BaseModel):
 
 class RenameImagePayload(BaseModel):
     new_name: str
-
-
-@app.on_event("startup")
-def warmup_model():
-    try:
-        get_bg_session()
-        print("Modelo rembg carregado no startup.")
-    except Exception as exc:
-        print(f"Falha ao aquecer rembg: {exc}")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -102,9 +99,31 @@ def media_url(path: Path) -> str:
 
 
 def remove_background(raw_bytes: bytes) -> Image.Image:
-    session = get_bg_session()
-    result = remove(raw_bytes, session=session)
-    return Image.open(BytesIO(result)).convert("RGBA")
+    # Serialize model access to avoid simultaneous session initialization and
+    # release the cached model after inactivity; never evict during inference.
+    global bg_timer, bg_generation
+    with bg_lock:
+        bg_generation += 1
+        generation = bg_generation
+        if bg_timer is not None:
+            bg_timer.cancel()
+        try:
+            result = remove(raw_bytes, session=get_bg_session())
+            return Image.open(BytesIO(result)).convert("RGBA")
+        finally:
+            bg_timer = threading.Timer(BG_IDLE_SECONDS, release_bg_session, args=(generation,))
+            bg_timer.daemon = True
+            bg_timer.start()
+
+
+def release_bg_session(generation):
+    global bg_session, bg_timer
+    with bg_lock:
+        if generation != bg_generation:
+            return
+        bg_session = None
+        bg_timer = None
+        gc.collect()
 
 
 def normalize_output_options(
